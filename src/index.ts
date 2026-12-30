@@ -389,7 +389,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
   }
 
   lines.push('')
-  lines.push(`本会话自动提醒：${subscribed ? '已开启' : '未开启'}（发送 /reset sub 开启，/reset test 预览推送）`)
+  lines.push(`本会话自动提醒：${subscribed ? '已开启' : '未开启'}（发送 /quota sub 开启，/quota test 预览推送）`)
   lines.push('Data: codex-reset.com · antigravityreset.com')
   return lines.join('\n')
 }
@@ -488,10 +488,10 @@ export default definePlugin<Config>({
   },
 
   commands: {
-    reset: {
+    quota: {
       description: '查询或订阅 AI 额度重置提醒',
-      usage: '/reset [sub|unsub|test|check]',
-      aliases: ['重置', '额度重置'],
+      usage: '/quota [sub|unsub|test|check]',
+      aliases: ['重置', '额度重置', '重置提醒'],
       scenes: ['group', 'c2c'],
       async handler({ session, ctx, args }) {
         const subCmd = (args[0] ?? '').trim().toLowerCase()
@@ -552,7 +552,7 @@ export default definePlugin<Config>({
         if (subCmd === 'check' || subCmd === '检查') {
           const res = await pollAndNotify(ctx)
           if (res.checked === 0 && !res.errors.length) {
-            return '当前没有任何已订阅会话，请先发送 /reset sub 开启订阅。'
+            return '当前没有任何已订阅会话，请先发送 /quota sub 开启订阅。'
           }
           return `检查完成：共扫描 ${res.checked} 条记录，新推送 ${res.pushed} 条${res.errors.length ? `\n⚠️ ${res.errors.join('；')}` : ''}。`
         }

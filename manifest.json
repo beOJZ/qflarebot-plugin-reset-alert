@@ -11,12 +11,13 @@
   "conflicts": [],
   "commands": [
     {
-      "name": "reset",
+      "name": "quota",
       "description": "查询或订阅 AI 额度重置提醒",
-      "usage": "/reset [sub|unsub|test|check]",
+      "usage": "/quota [sub|unsub|test|check]",
       "aliases": [
         "重置",
-        "额度重置"
+        "额度重置",
+        "重置提醒"
       ],
       "scenes": [
         "group",
