@@ -1,0 +1,21 @@
+{
+  "name": "qflarebot-plugin-reset-alert",
+  "version": "0.1.0",
+  "description": "监控 OpenAI Codex 与 Google Antigravity 额度重置预告及重置生效公告，支持私聊与群聊查询、测试和定时主动推送",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "qflarebot-plugin"
+  ],
+  "scripts": {
+    "build": "qqbot-plugin build",
+    "sync": "qqbot-plugin build && node -e \"require('node:fs').copyFileSync('dist/manifest.json','manifest.json')\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@qqbot/plugin-cli": "file:../QFlareBot/packages/plugin-cli",
+    "@qqbot/sdk": "file:../QFlareBot/packages/sdk",
+    "typescript": "^5.9.0"
+  }
+}

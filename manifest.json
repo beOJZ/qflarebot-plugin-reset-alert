@@ -1,0 +1,61 @@
+{
+  "name": "reset-alert",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "permissions": [
+    "net",
+    "kv",
+    "proactive"
+  ],
+  "depends": {},
+  "conflicts": [],
+  "commands": [
+    {
+      "name": "reset",
+      "description": "查询或订阅 AI 额度重置提醒",
+      "usage": "/reset [sub|unsub|test|check]",
+      "aliases": [
+        "重置",
+        "额度重置"
+      ],
+      "scenes": [
+        "group",
+        "c2c"
+      ]
+    }
+  ],
+  "regex": [],
+  "events": [],
+  "buttons": [],
+  "cron": [
+    {
+      "name": "check-resets",
+      "cron": "*/10 * * * *"
+    }
+  ],
+  "routes": [],
+  "hasMiddleware": false,
+  "services": [],
+  "durableObjects": [],
+  "displayName": "额度重置提醒",
+  "description": "追踪 OpenAI Codex 与 Google Antigravity 额度重置预告及重置生效公告，支持私聊/群聊查询与定时主动推送",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "enableCodex": {
+        "type": "boolean",
+        "title": "监控 OpenAI Codex (codex-reset.com)",
+        "default": true
+      },
+      "enableAntigravity": {
+        "type": "boolean",
+        "title": "监控 Google Antigravity (antigravityreset.com)",
+        "default": true
+      }
+    }
+  },
+  "defaultConfig": {
+    "enableCodex": true,
+    "enableAntigravity": true
+  }
+}

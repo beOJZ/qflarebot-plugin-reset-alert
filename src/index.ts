@@ -1,0 +1,576 @@
+import { definePlugin } from '@qqbot/sdk'
+import type { PluginContext } from '@qqbot/sdk'
+
+export interface Config {
+  enableCodex: boolean
+  enableAntigravity: boolean
+}
+
+type ProviderKey = 'codex' | 'antigravity'
+type AlertStage = 'preview' | 'confirmed'
+
+export interface ResetAlertItem {
+  provider: ProviderKey
+  providerLabel: string
+  id: string
+  stage: AlertStage
+  /** Dedupe key: `${provider}:${id}:${stage}` */
+  key: string
+  summary: string
+  announcedAt: string
+  url: string
+  windowLabel?: string
+  credit: string
+}
+
+interface SubscriptionTarget {
+  scene: 'group' | 'c2c'
+  id: string
+  addedAt: number
+}
+
+interface StoredState {
+  seenKeys: string[]
+  initialized: boolean
+  lastCheckAt?: number
+}
+
+const SUBS_KEY = 'subs_v1'
+const STATE_KEY = 'state_v1'
+const MAX_SEEN_KEYS = 200
+const RECENT_WINDOW_MS = 48 * 3600 * 1000
+const USER_AGENT = 'qflarebot-reset-alert/0.1.0 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
+const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
+
+function formatBeijingTime(iso: string | undefined | null): string {
+  if (!iso) return '未知时间'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d) + ' (北京时间)'
+  } catch {
+    return d.toISOString()
+  }
+}
+
+function cleanText(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
+}
+
+function isRecent(iso: string): boolean {
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return false
+  return Date.now() - t <= RECENT_WINDOW_MS
+}
+
+export async function fetchCodexAlerts(): Promise<ResetAlertItem[]> {
+  const res = await fetch(CODEX_FEED_URL, {
+    headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`codex-reset.com HTTP ${res.status}`)
+  const data = (await res.json()) as {
+    signal?: {
+      tweet_id?: string
+      summary?: string
+      at?: string
+      url?: string
+      kind?: string
+      active?: boolean
+    } | null
+    events?: Array<{
+      id?: string
+      type?: string
+      group?: string
+      summary?: string
+      url?: string
+      announced_at?: string
+      observed_at?: string
+      preview?: boolean
+      official_window?: { label?: string } | null
+      announcement_state?: string
+      observation_result?: string
+    }>
+  }
+
+  const map = new Map<string, ResetAlertItem>()
+
+  // 1. Live active signal (preview / candidate announcement)
+  const sig = data.signal
+  if (sig?.active && sig.tweet_id && sig.summary) {
+    const stage: AlertStage = sig.kind === 'confirmed' ? 'confirmed' : 'preview'
+    const key = `codex:${sig.tweet_id}:${stage}`
+    map.set(key, {
+      provider: 'codex',
+      providerLabel: 'OpenAI Codex',
+      id: String(sig.tweet_id),
+      stage,
+      key,
+      summary: cleanText(sig.summary),
+      announcedAt: sig.at ?? new Date().toISOString(),
+      url: sig.url ?? 'https://codex-reset.com/',
+      credit: 'Data: codex-reset.com (https://codex-reset.com/)',
+    })
+  }
+
+  // 2. Structured events (both preview & confirmed reset/boost)
+  const events = Array.isArray(data.events) ? data.events.slice(0, 12) : []
+  for (const ev of events) {
+    if (!ev?.id || !ev.summary) continue
+    const id = String(ev.id)
+    const baseAt = ev.announced_at ?? ev.observed_at ?? ''
+    const windowLabel = ev.official_window?.label || undefined
+    const url = ev.url ?? 'https://codex-reset.com/'
+
+    // Preview alert
+    if (ev.preview === true || ev.announcement_state === 'preview') {
+      const key = `codex:${id}:preview`
+      if (!map.has(key)) {
+        map.set(key, {
+          provider: 'codex',
+          providerLabel: 'OpenAI Codex',
+          id,
+          stage: 'preview',
+          key,
+          summary: cleanText(ev.summary),
+          announcedAt: baseAt,
+          url,
+          windowLabel,
+          credit: 'Data: codex-reset.com (https://codex-reset.com/)',
+        })
+      }
+    }
+
+    // Confirmed / observed reset alert
+    if (ev.preview === false || ev.observation_result === 'reset_observed') {
+      const key = `codex:${id}:confirmed`
+      if (!map.has(key)) {
+        map.set(key, {
+          provider: 'codex',
+          providerLabel: 'OpenAI Codex',
+          id,
+          stage: 'confirmed',
+          key,
+          summary: cleanText(ev.summary),
+          announcedAt: ev.observed_at ?? baseAt,
+          url,
+          windowLabel,
+          credit: 'Data: codex-reset.com (https://codex-reset.com/)',
+        })
+      }
+    }
+  }
+
+  return [...map.values()].sort((a, b) => Date.parse(b.announcedAt) - Date.parse(a.announcedAt))
+}
+
+/** Extract JSON array following `"initialEvents":` from antigravityreset.com SSR HTML */
+function extractAntigravityEvents(html: string): Array<{
+  id?: string
+  announcedAt?: string
+  sourceUrl?: string
+  text?: string
+  verified?: boolean
+}> {
+  // Handle both unescaped and JS-string-escaped RSC payload
+  for (const marker of ['\\"initialEvents\\":', '"initialEvents":']) {
+    const idx = html.indexOf(marker)
+    if (idx < 0) continue
+    const start = html.indexOf('[', idx + marker.length)
+    if (start < 0) continue
+
+    const isEscaped = marker.startsWith('\\"')
+    // Walk to matching closing bracket
+    let depth = 0
+    let inStr = false
+    let escape = false
+    let end = -1
+    const limit = Math.min(html.length, start + 60_000)
+
+    if (!isEscaped) {
+      for (let i = start; i < limit; i++) {
+        const ch = html[i]
+        if (escape) {
+          escape = false
+          continue
+        }
+        if (ch === '\\') {
+          escape = true
+          continue
+        }
+        if (ch === '"') {
+          inStr = !inStr
+          continue
+        }
+        if (inStr) continue
+        if (ch === '[') depth++
+        else if (ch === ']') {
+          depth--
+          if (depth === 0) {
+            end = i + 1
+            break
+          }
+        }
+      }
+      if (end > start) {
+        try {
+          const parsed = JSON.parse(html.slice(start, end))
+          if (Array.isArray(parsed)) return parsed
+        } catch {
+          // continue fallback
+        }
+      }
+    } else {
+      // RSC payload is a JS string literal: \" -> ", \\\\n -> \\n (keep valid JSON escape)
+      const rawSlice = html.slice(start, limit)
+      const unescaped = rawSlice
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+      for (let i = 0; i < unescaped.length; i++) {
+        const ch = unescaped[i]
+        if (escape) {
+          escape = false
+          continue
+        }
+        if (ch === '\\') {
+          escape = true
+          continue
+        }
+        if (ch === '"') {
+          inStr = !inStr
+          continue
+        }
+        if (inStr) continue
+        if (ch === '[') depth++
+        else if (ch === ']') {
+          depth--
+          if (depth === 0) {
+            end = i + 1
+            break
+          }
+        }
+      }
+      if (end > 0) {
+        try {
+          const parsed = JSON.parse(unescaped.slice(0, end))
+          if (Array.isArray(parsed)) return parsed
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+  return []
+}
+
+export async function fetchAntigravityAlerts(): Promise<ResetAlertItem[]> {
+  const res = await fetch(ANTIGRAVITY_URL, {
+    headers: { 'user-agent': USER_AGENT, accept: 'text/html' },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`antigravityreset.com HTTP ${res.status}`)
+  const html = await res.text()
+  const rawEvents = extractAntigravityEvents(html)
+
+  const items: ResetAlertItem[] = []
+  for (const ev of rawEvents.slice(0, 8)) {
+    if (!ev?.id || !ev.text) continue
+    const id = String(ev.id)
+    const text = cleanText(ev.text)
+    const looksPreview =
+      ev.verified === false ||
+      /\b(will reset|tomorrow|upcoming|soon|planned|preview)\b/i.test(text)
+    const stage: AlertStage = looksPreview ? 'preview' : 'confirmed'
+    items.push({
+      provider: 'antigravity',
+      providerLabel: 'Google Antigravity (反重力)',
+      id,
+      stage,
+      key: `antigravity:${id}:${stage}`,
+      summary: text,
+      announcedAt: ev.announcedAt ?? '',
+      url: ev.sourceUrl ?? 'https://antigravityreset.com/',
+      credit: 'Data: antigravityreset.com (https://antigravityreset.com/)',
+    })
+  }
+  return items.sort((a, b) => Date.parse(b.announcedAt) - Date.parse(a.announcedAt))
+}
+
+async function fetchAllAlerts(config: Config): Promise<{ items: ResetAlertItem[]; errors: string[] }> {
+  const errors: string[] = []
+  const items: ResetAlertItem[] = []
+  const tasks: Array<Promise<void>> = []
+
+  if (config.enableCodex !== false) {
+    tasks.push(
+      fetchCodexAlerts()
+        .then((list) => {
+          items.push(...list)
+        })
+        .catch((err: unknown) => {
+          errors.push(`Codex 获取失败: ${err instanceof Error ? err.message : String(err)}`)
+        }),
+    )
+  }
+  if (config.enableAntigravity !== false) {
+    tasks.push(
+      fetchAntigravityAlerts()
+        .then((list) => {
+          items.push(...list)
+        })
+        .catch((err: unknown) => {
+          errors.push(`Antigravity 获取失败: ${err instanceof Error ? err.message : String(err)}`)
+        }),
+    )
+  }
+
+  await Promise.all(tasks)
+  return { items, errors }
+}
+
+function formatAlertMessage(item: ResetAlertItem, isTest = false): string {
+  const badge = item.stage === 'preview' ? '🔔 额度重置预告' : '🎉 额度重置生效 / 公告'
+  const testTag = isTest ? '（测试预览）' : ''
+  const lines = [
+    `${badge}${testTag}｜${item.providerLabel}`,
+    `时间：${formatBeijingTime(item.announcedAt)}`,
+  ]
+  if (item.windowLabel) {
+    lines.push(`预计窗口：${item.windowLabel}`)
+  }
+  lines.push(`内容：${item.summary}`)
+  lines.push(`原帖：${item.url}`)
+  lines.push(item.credit)
+  return lines.join('\n')
+}
+
+function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscribed: boolean): string {
+  const lines: string[] = ['📊 AI 额度重置最新动态']
+
+  const codexPreview = items.find((i) => i.provider === 'codex' && i.stage === 'preview')
+  const codexConfirmed = items.find((i) => i.provider === 'codex' && i.stage === 'confirmed')
+  const agyLatest = items.find((i) => i.provider === 'antigravity')
+
+  lines.push('')
+  lines.push('【OpenAI Codex】')
+  if (codexPreview) {
+    lines.push(`• 最新预告：${formatBeijingTime(codexPreview.announcedAt)}`)
+    lines.push(`  ${codexPreview.summary}`)
+  }
+  if (codexConfirmed) {
+    lines.push(`• 最近重置：${formatBeijingTime(codexConfirmed.announcedAt)}`)
+    lines.push(`  ${codexConfirmed.summary}`)
+  }
+  if (!codexPreview && !codexConfirmed) {
+    lines.push('• 暂无数据')
+  }
+
+  lines.push('')
+  lines.push('【Google Antigravity (反重力)】')
+  if (agyLatest) {
+    const label = agyLatest.stage === 'preview' ? '最新预告' : '最近重置'
+    lines.push(`• ${label}：${formatBeijingTime(agyLatest.announcedAt)}`)
+    lines.push(`  ${agyLatest.summary}`)
+  } else {
+    lines.push('• 暂无数据')
+  }
+
+  if (errors.length) {
+    lines.push('')
+    lines.push(`⚠️ ${errors.join('；')}`)
+  }
+
+  lines.push('')
+  lines.push(`本会话自动提醒：${subscribed ? '已开启' : '未开启'}（发送 /reset sub 开启，/reset test 预览推送）`)
+  lines.push('Data: codex-reset.com · antigravityreset.com')
+  return lines.join('\n')
+}
+
+async function loadSubs(ctx: PluginContext<Config>): Promise<SubscriptionTarget[]> {
+  const data = await ctx.kv.getJSON<SubscriptionTarget[]>(SUBS_KEY)
+  return Array.isArray(data) ? data : []
+}
+
+async function saveSubs(ctx: PluginContext<Config>, subs: SubscriptionTarget[]): Promise<void> {
+  await ctx.kv.put(SUBS_KEY, JSON.stringify(subs))
+}
+
+async function loadState(ctx: PluginContext<Config>): Promise<StoredState> {
+  const data = await ctx.kv.getJSON<StoredState>(STATE_KEY)
+  if (data && Array.isArray(data.seenKeys)) return data
+  return { seenKeys: [], initialized: false }
+}
+
+async function saveState(ctx: PluginContext<Config>, state: StoredState): Promise<void> {
+  const trimmed: StoredState = {
+    initialized: state.initialized,
+    seenKeys: state.seenKeys.slice(-MAX_SEEN_KEYS),
+    lastCheckAt: state.lastCheckAt,
+  }
+  await ctx.kv.put(STATE_KEY, JSON.stringify(trimmed))
+}
+
+async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: number; checked: number; errors: string[] }> {
+  const subs = await loadSubs(ctx)
+  if (!subs.length) return { pushed: 0, checked: 0, errors: [] }
+
+  const { items, errors } = await fetchAllAlerts(ctx.config)
+  if (!items.length) return { pushed: 0, checked: 0, errors }
+
+  const state = await loadState(ctx)
+  const seen = new Set(state.seenKeys)
+
+  // First run after initialization: record existing items without spamming historical alerts
+  if (!state.initialized) {
+    for (const item of items) seen.add(item.key)
+    await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
+    return { pushed: 0, checked: items.length, errors }
+  }
+
+  const fresh = items.filter((item) => !seen.has(item.key) && isRecent(item.announcedAt))
+  if (!fresh.length) {
+    return { pushed: 0, checked: items.length, errors }
+  }
+
+  // Send oldest new alert first (e.g. preview before confirmed)
+  fresh.reverse()
+  let pushed = 0
+  for (const item of fresh) {
+    const msg = formatAlertMessage(item, false)
+    for (const sub of subs) {
+      const res = await ctx.api.sendMessage({ scene: sub.scene, id: sub.id }, msg)
+      if (!res.ok) {
+        ctx.logger.warn('重置提醒推送失败', { target: sub, key: item.key, error: res.error })
+      } else {
+        pushed++
+      }
+    }
+    seen.add(item.key)
+  }
+
+  await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
+  return { pushed, checked: items.length, errors }
+}
+
+export default definePlugin<Config>({
+  name: 'reset-alert',
+  apiVersion: 1,
+  displayName: '额度重置提醒',
+  description: '追踪 OpenAI Codex 与 Google Antigravity 额度重置预告及重置生效公告，支持私聊/群聊查询与定时主动推送',
+  permissions: ['net', 'kv', 'proactive'],
+
+  configSchema: {
+    type: 'object',
+    properties: {
+      enableCodex: {
+        type: 'boolean',
+        title: '监控 OpenAI Codex (codex-reset.com)',
+        default: true,
+      },
+      enableAntigravity: {
+        type: 'boolean',
+        title: '监控 Google Antigravity (antigravityreset.com)',
+        default: true,
+      },
+    },
+  },
+  defaultConfig: {
+    enableCodex: true,
+    enableAntigravity: true,
+  },
+
+  commands: {
+    reset: {
+      description: '查询或订阅 AI 额度重置提醒',
+      usage: '/reset [sub|unsub|test|check]',
+      aliases: ['重置', '额度重置'],
+      scenes: ['group', 'c2c'],
+      async handler({ session, ctx, args }) {
+        const subCmd = (args[0] ?? '').trim().toLowerCase()
+        const scene = session.scene === 'group' ? 'group' : 'c2c'
+        const targetId = session.scene === 'group' ? session.groupId : session.userId
+        if (!targetId) return '无法识别当前会话 ID'
+
+        if (subCmd === 'sub' || subCmd === '订阅' || subCmd === 'on') {
+          const subs = await loadSubs(ctx)
+          const exists = subs.some((s) => s.scene === scene && s.id === targetId)
+          if (!exists) {
+            subs.push({ scene, id: targetId, addedAt: Date.now() })
+            await saveSubs(ctx, subs)
+          }
+          // Seed known alerts on first subscription so old history doesn't spam
+          const state = await loadState(ctx)
+          if (!state.initialized) {
+            const { items } = await fetchAllAlerts(ctx.config)
+            await saveState(ctx, {
+              initialized: true,
+              seenKeys: items.map((i) => i.key),
+              lastCheckAt: Date.now(),
+            })
+          }
+          const tip =
+            scene === 'group'
+              ? '\n（群聊主动推送需群主在手机 QQ 机器人设置中开启「机器人主动在群聊内发言」）'
+              : ''
+          return `✅ 已开启本会话的额度重置提醒（每 10 分钟检测一次，重置预告与正式重置均会推送）。${tip}`
+        }
+
+        if (subCmd === 'unsub' || subCmd === '退订' || subCmd === 'off') {
+          const subs = await loadSubs(ctx)
+          const next = subs.filter((s) => !(s.scene === scene && s.id === targetId))
+          if (next.length === subs.length) return '当前会话尚未订阅额度重置提醒。'
+          await saveSubs(ctx, next)
+          return '已关闭本会话的额度重置自动提醒。'
+        }
+
+        if (subCmd === 'test' || subCmd === '测试') {
+          const { items, errors } = await fetchAllAlerts(ctx.config)
+          const sample =
+            items.find((i) => i.provider === 'codex' && i.stage === 'preview') ??
+            items.find((i) => i.provider === 'codex') ??
+            items[0]
+          if (!sample) {
+            return `未拉取到最新测试数据${errors.length ? `（${errors.join('；')}）` : ''}`
+          }
+          const agy = items.find((i) => i.provider === 'antigravity')
+          const parts = [formatAlertMessage(sample, true)]
+          if (agy && agy.key !== sample.key) {
+            parts.push('---')
+            parts.push(formatAlertMessage(agy, true))
+          }
+          return parts.join('\n')
+        }
+
+        if (subCmd === 'check' || subCmd === '检查') {
+          const res = await pollAndNotify(ctx)
+          if (res.checked === 0 && !res.errors.length) {
+            return '当前没有任何已订阅会话，请先发送 /reset sub 开启订阅。'
+          }
+          return `检查完成：共扫描 ${res.checked} 条记录，新推送 ${res.pushed} 条${res.errors.length ? `\n⚠️ ${res.errors.join('；')}` : ''}。`
+        }
+
+        // Default: show latest status
+        const [{ items, errors }, subs] = await Promise.all([fetchAllAlerts(ctx.config), loadSubs(ctx)])
+        const subscribed = subs.some((s) => s.scene === scene && s.id === targetId)
+        return formatStatusSummary(items, errors, subscribed)
+      },
+    },
+  },
+
+  cron: {
+    'check-resets': {
+      cron: '*/10 * * * *',
+      async handler({ ctx }) {
+        await pollAndNotify(ctx)
+      },
+    },
+  },
+})
