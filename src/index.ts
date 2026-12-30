@@ -496,7 +496,8 @@ export default definePlugin<Config>({
       async handler({ session, ctx, args }) {
         const subCmd = (args[0] ?? '').trim().toLowerCase()
         const scene = session.scene === 'group' ? 'group' : 'c2c'
-        const targetId = session.scene === 'group' ? session.groupId : session.userId
+        const targetId = (session as { targetId?: string; groupId?: string; userId?: string }).targetId
+          || (session.scene === 'group' ? session.groupId : session.userId)
         if (!targetId) return '无法识别当前会话 ID'
 
         if (subCmd === 'sub' || subCmd === '订阅' || subCmd === 'on') {
