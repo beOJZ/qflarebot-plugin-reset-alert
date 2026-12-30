@@ -62,7 +62,7 @@ function formatBeijingTime(iso: string | undefined | null): string {
 }
 
 function cleanText(raw: string): string {
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 400)
 }
 
 function isRecent(iso: string): boolean {
@@ -444,8 +444,11 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
   fresh.reverse()
   let pushed = 0
   for (const item of fresh) {
+    const itemTs = Date.parse(item.announcedAt)
     const msg = formatAlertMessage(item, false)
     for (const sub of subs) {
+      // Never push announcements published before this chat subscribed
+      if (Number.isFinite(itemTs) && sub.addedAt && itemTs <= sub.addedAt) continue
       const res = await ctx.api.sendMessage({ scene: sub.scene, id: sub.id }, msg)
       if (!res.ok) {
         ctx.logger.warn('重置提醒推送失败', { target: sub, key: item.key, error: res.error })
