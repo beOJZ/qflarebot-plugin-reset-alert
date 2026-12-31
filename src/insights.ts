@@ -57,7 +57,7 @@ async function comments(ctx: Context, item: Item): Promise<Sample> {
   let fetched=now
   try {
     const res = await fetch('https://api.fxtwitter.com/2/conversation/' + item.id, {
-      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.7 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
+      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.8 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
       redirect:'manual', signal:AbortSignal.timeout(5500),
     })
     phase='HTTP '+res.status
@@ -181,18 +181,13 @@ export async function analyze(ctx:Context,items:Item[],errors:string[]) {
         lines.push('时间推算：'+(guess?.window?'现有信息有分歧':'样本或时间范围不足')+'，暂不预测')
       }
     }
-    const feedback:string[]=[]
-    if (d) for (const i of [d.yes,d.no]) {
-      const r=sample.rows[i]
-      if (!r) continue
-      const neg=/(?:haven.t|didn.t|not|never|still waiting|未|没).{0,35}(?:reset|receiv|got|yet|到账|重置)|no reset/i.test(r.text)
-      const pos=/(?:my|i |mine|我的|我已).{0,40}(?:got|received|reset|refresh|重置|到账)/i.test(r.text)
-      if (i===d.no?neg:pos&&!neg) feedback.push(stamp(r.at)+(i===d.no?' 尚未收到':' 已收到'))
+    // Negative, absent and inconclusive personal reports are not useful in a status card.
+    const receipt=d && sample.rows[d.yes]
+    if (receipt && !sample.cachedAt && !sample.unavailable && !receipt.author &&
+        !/\?|？|haven.t|didn.t|\b(?:not|no|never|if|hope|wish|would|could|waiting)\b|未|没|希望|假如/i.test(receipt.text) &&
+        /\bi (?:just |already |finally |have )*(?:got|received) (?:my |a |the )?(?:quota |rate limit )?reset\b|\bmy (?:quota|limits?|usage) (?:has |just |already |finally |was |is )*(?:reset|refreshed)\b|我(?:的额度)?(?:已|刚|已经)(?:收到重置|重置|到账)/i.test(receipt.text)) {
+      lines.push('到账反馈：'+stamp(receipt.at)+' 有认证用户确认额度已恢复')
     }
-    if (feedback.length) lines.push('认证用户反馈：'+feedback.join('；')+'（发言时间，仅代表个人）')
-    if (sample.cachedAt) lines.push('评论缓存：'+stamp(sample.cachedAt)+'，暂未刷新')
-    if (sample.unavailable) lines.push('评论暂不可用，未计入分析')
-    else if (!owner&&!feedback.length&&sample.scanned) lines.push('评论样本：'+sample.scanned+' 条，未提取到明确时间反馈')
     item.insight=lines
   }))
 }
