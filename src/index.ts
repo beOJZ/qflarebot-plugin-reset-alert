@@ -1,5 +1,6 @@
 import { definePlugin } from '@qqbot/sdk'
-import type { PluginContext } from '@qqbot/sdk'
+import { analyze } from './insights'
+import type { Session, PluginContext } from '@qqbot/sdk'
 
 export interface Config {
   enableCodex: boolean
@@ -19,6 +20,10 @@ export interface ResetAlertItem {
   summary: string
   announcedAt: string
   url: string
+  insight?: string[]
+  deadline?: string
+  start?: string
+  siteHours?: string
   history?: string[]
   series?: Note
   windowLabel?: string
@@ -41,7 +46,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.4 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.5 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 
@@ -57,9 +62,9 @@ function formatBeijingTime(iso: string | undefined | null): string {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
-    }).format(d) + ' (北京时间)'
+    }).format(d)
   } catch {
-    return d.toISOString()
+    return new Date(d.getTime()+8*3600000).toISOString().slice(5,16).replace('-', '/').replace('T',' ')
   }
 }
 
@@ -167,13 +172,18 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
       headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
       signal: AbortSignal.timeout(15_000),
     })
-    if (!res.ok) throw new Error(`codex-reset.com HTTP ${res.status}`)
+    if (!res.ok) {
+      const value=res.headers.get('retry-after') || ''
+      const until=/^\d+$/.test(value) ? Date.now()+Number(value)*1000 : Date.parse(value)
+      throw Object.assign(new Error(`codex-reset.com HTTP ${res.status}`),{status:res.status,until})
+    }
     return res.json()
   }
 
   // Only forecast determines state. The feed enriches text and permalinks, never timing.
   const [forecast, feed] = await Promise.all([
     read('https://codex-reset.com/api/forecast') as Promise<{
+      time_window?: { label?: string; timezone?: string }
       reset_outlook?: { history_times_utc?: string[] }
       last_reset_at?: string
       official_signal?: {
@@ -182,7 +192,7 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
         summary?: string
         url?: string
         active?: boolean
-        window?: { end_at?: string }
+        window?: { start_at?: string; end_at?: string }
       } | null
     }>,
     read(CODEX_FEED_URL).catch(() => null) as Promise<{
@@ -221,6 +231,7 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
     const summary = await selectParagraph(ctx, 'codex:' + sig.tweet_id, text)
     items.unshift({
       ...common, id: sig.tweet_id, stage: 'preview', key: `codex:${sig.tweet_id}:preview`,
+      deadline: end, start: sig.window?.start_at, siteHours: forecast.time_window?.label + ' ' + forecast.time_window?.timezone,
       announcedAt: sig.at, url: sig.url || tweet?.url || 'https://codex-reset.com/',
       summary: summary || '出现新的额度重置信号，尚未确认生效。',
       windowLabel: Number.isFinite(deadline) ? '截至 ' + formatBeijingTime(end) + '，非确定生效时间' : timing(summary),
@@ -229,17 +240,28 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
   return items
 }
 
-async function readCodex(ctx: PluginContext<Config>) {
-  const key = 'codex_forecast_v2'
-  const now = Date.now()
-  const cached = await ctx.kv.getJSON<{ until: number; items: ResetAlertItem[] }>(key).catch(() => null)
-  if (cached && cached.until > now) return cached.items
-  const items = await fetchCodexAlerts(ctx)
-  await ctx.kv.put(key, JSON.stringify({ until: Date.now() + 60_000, items }), { ttl: 120 })
-    .catch(() => ctx.logger.warn('Codex 缓存写入失败'))
-  return items
+async function readCodex(ctx:Context,errors:string[],display:boolean) {
+  const key='codex_forecast_v3'
+  const now=Date.now()
+  let data=await ctx.kv.getJSON<Snapshot>(key).catch(()=>null)
+  if (!data || now>=data.next) {
+    try {
+      const items=await fetchCodexAlerts(ctx)
+      data={items,fetchedAt:now,next:Date.now()+60000,failures:0}
+    } catch(err) {
+      const {status,until}=err as {status?:number;until?:number}
+      const failures=(data?.failures||0)+1
+      const delay=Math.min(360,([403,429].includes(status||0)?60:5)*2**Math.min(failures-1,7))
+      const next=Math.max(now+delay*60000, Number.isFinite(until)?Number(until):0)
+      data={items:data?.items||[],fetchedAt:data?.fetchedAt||0,failures,next,error:err instanceof Error?err.message:'请求失败'}
+    }
+    await ctx.kv.put(key,JSON.stringify(data),{ttl:Math.max(86400,Math.ceil((data.next-now)/1000))}).catch(()=>ctx.logger.warn('Codex 缓存写入失败'))
+  }
+  if (!data.error) return data.items.filter(x=>!(Date.parse(x.deadline||'')<=now))
+  const stale=display && now-data.fetchedAt<86400000 && data.items.length
+  errors.push('Codex：'+data.error+(stale?'，显示缓存（'+formatBeijingTime(new Date(data.fetchedAt).toISOString())+'）':'')+'，'+Math.ceil((data.next-now)/60000)+' 分钟后可刷新')
+  return stale ? data.items.filter(x=>x.stage==='confirmed') : []
 }
-
 
 /** Extract JSON array following `"initialEvents":` from antigravityreset.com SSR HTML */
 function extractAntigravityEvents(html: string): Array<{
@@ -443,7 +465,7 @@ async function fetchAllAlerts(ctx: PluginContext<Config>, display = false): Prom
 
   if (config.enableCodex !== false) {
     tasks.push(
-      readCodex(ctx)
+      readCodex(ctx,errors,display)
         .then((list) => {
           items.push(...list)
         })
@@ -468,19 +490,65 @@ async function fetchAllAlerts(ctx: PluginContext<Config>, display = false): Prom
   return { items, errors }
 }
 
+const TITLE = '📊 AI 额度重置（东八区时间）'
+function safe(s:string) {
+  return s.replace(/[\r\n]+/g,' ').replace(/[<>*_~\[\]#`|@]/g,c=>String.fromCharCode(c.charCodeAt(0)+0xfee0))
+}
+function rich(text:string) {
+  const md=text.split('\n').map((line,i)=>{
+    if (!i) return '# '+safe(line)
+    if (line.startsWith('【')) return '## '+safe(line.slice(1,-1))
+    if (line.startsWith('• ')) {
+      const pos=line.indexOf('：')
+      if (pos>1) return '**'+safe(line.slice(2,pos))+'**：'+safe(line.slice(pos+1))
+    }
+    if (line.startsWith('  ')) return '> '+safe(line.trim())
+    if (line.startsWith('Data: ') && line.includes('FxEmbed')) return '***\n数据：[Codex Reset](https://codex-reset.com/) · [Antigravity Reset](https://antigravityreset.com/) · [FxEmbed](https://github.com/FxEmbed/FxEmbed)'
+    if (line.startsWith('Data:')) return safe(line)
+    return safe(line)
+  }).join('\n')
+  return { text, markdown:{content:md} }
+}
+
+async function respond(session:Session,ctx:Context,items:ResetAlertItem[],errors:string[],subscribed:boolean) {
+  // One passive C2C response: send the heading before awaiting the analysis.
+  const render=()=>formatStatusSummary(items,errors,subscribed)
+  if (!session.reply) return render()
+  let id:string|undefined
+  const messageId=session.messageId
+  if (session.scene==='c2c' && messageId && ctx.api?.streamChunk) {
+    const first=await ctx.api.streamChunk(session.userId,'# '+TITLE+'\n\n',
+      {messageId,markdown:true,index:0,msgSeq:1,final:false})
+    if (first.ok) id=first.messageId
+    else if (!first.code && (!first.status || first.status>=500)) {
+      ctx.logger.warn('流式首片状态未知，避免重复发送')
+      return
+    }
+  }
+  await analyze(ctx,items,errors).catch(()=>ctx.logger.warn('重置分析不可用'))
+  const result=rich(render())
+  if (!id) { await session.reply(result); return }
+  const body=result.markdown.content.split('\n').slice(1).join('\n').trimStart()
+  const last=await ctx.api.streamChunk(session.userId,body,
+    {messageId,markdown:true,index:1,msgSeq:2,streamId:id,final:true})
+  if (!last.ok) ctx.logger.warn('流式结束片失败',{status:last.status,code:last.code})
+}
+
+
 function formatAlertMessage(item: ResetAlertItem, isTest = false): string {
   const badge = item.stage === 'preview' ? '🔔 额度重置预告' : '🎉 额度重置生效 / 公告'
   const testTag = isTest ? '（测试预览）' : ''
   const lines = [
-    `${badge}${testTag}｜${item.providerLabel}`,
+    `${badge}${isTest ? '' : '（东八区时间）'}${testTag}｜${item.providerLabel}`,
     `时间：${formatBeijingTime(item.announcedAt)}`,
   ]
   if (item.windowLabel) {
     lines.push(`预计窗口：${item.windowLabel}`)
   }
-  lines.push(`内容：${item.summary}`)
+  lines.push('  '+item.summary)
+  for (const line of item.insight || []) lines.push('• '+line)
   if (item.stage === 'confirmed' && item.history?.length) {
-    lines.push('近7天（北京时间）：' + recent(item.history).map(t => formatBeijingTime(t).split(' (')[0]).join('、'))
+    lines.push('近7天：' + recent(item.history).map(t => formatBeijingTime(t)).join('、'))
   }
   lines.push(`原帖：${item.url}`)
   lines.push(item.credit)
@@ -488,7 +556,7 @@ function formatAlertMessage(item: ResetAlertItem, isTest = false): string {
 }
 
 function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscribed: boolean): string {
-  const lines: string[] = ['📊 AI 额度重置最新动态']
+  const lines: string[] = [TITLE]
 
   for (const provider of ['codex', 'antigravity'] as const) {
     const list = items.filter(x => x.provider === provider)
@@ -500,6 +568,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
       lines.push(`• 最新预告：${formatBeijingTime(preview.announcedAt)}`, '  ' + preview.summary)
       lines.push('  预计窗口：' + (preview.windowLabel || '未公布具体时间'))
     }
+    for (const line of (preview||confirmed)?.insight||[]) lines.push('• '+line)
     if (series && !(Date.parse(series.until || '') <= Date.now())) {
       lines.push('• 连续重置预告：' + formatBeijingTime(series.at))
       if (series.at !== preview?.announcedAt) lines.push('  ' + series.text)
@@ -508,7 +577,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
     if (confirmed) {
       lines.push('• 最近重置：' + formatBeijingTime(confirmed.announcedAt), '  ' + confirmed.summary)
       const times = recent(confirmed.history || list.filter(x => x.stage === 'confirmed').map(x => x.announcedAt))
-      lines.push('• 近7天已记录（北京时间）：' + (times.map(t => formatBeijingTime(t).split(' (')[0]).join('、') || '无'))
+      lines.push('• 近7天已记录：' + (times.map(t => formatBeijingTime(t)).join('、') || '无'))
     }
     if (!preview && !confirmed) lines.push(errors.some(e => e.startsWith(provider === 'codex' ? 'Codex' : 'Antigravity')) ? '• 暂时无法更新' : '• 暂无数据')
   }
@@ -520,7 +589,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
 
   lines.push('')
   lines.push(`本会话自动提醒：${subscribed ? '已开启' : '未开启'}（发送 /quota sub 开启，/quota test 预览推送）`)
-  lines.push('Data: https://codex-reset.com/ · antigravityreset.com')
+  lines.push('Data: https://codex-reset.com/ · antigravityreset.com · FxEmbed')
   return lines.join('\n')
 }
 
@@ -588,6 +657,7 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
   }
 
   // Send oldest new alert first (e.g. preview before confirmed)
+  await analyze(ctx,items,errors).catch(()=>ctx.logger.warn('重置分析不可用'))
   fresh.reverse()
   let pushed = 0
   for (const item of fresh) {
@@ -596,7 +666,7 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
     for (const sub of subs) {
       // Never push announcements published before this chat subscribed
       if (Number.isFinite(itemTs) && sub.addedAt && itemTs <= sub.addedAt) continue
-      const res = await ctx.api.sendMessage({ scene: sub.scene, id: sub.id }, msg)
+      const res = await ctx.api.sendMessage({ scene: sub.scene, id: sub.id }, rich(msg))
       if (!res.ok) {
         ctx.logger.warn('重置提醒推送失败', { target: sub, key: item.key, error: res.error })
       } else {
@@ -697,7 +767,8 @@ export default definePlugin<Config>({
             parts.push('---')
             parts.push(formatAlertMessage(agy, true))
           }
-          return parts.join('\n')
+          await session.reply(rich(TITLE+'\n'+parts.join('\n')))
+          return
         }
 
         if (subCmd === 'check' || subCmd === '检查') {
@@ -711,7 +782,7 @@ export default definePlugin<Config>({
         // Default: show latest status
         const [{ items, errors }, subs] = await Promise.all([fetchAllAlerts(ctx, true), loadSubs(ctx)])
         const subscribed = subs.some((s) => s.scene === scene && s.id === targetId)
-        return formatStatusSummary(items, errors, subscribed)
+        return respond(session,ctx,items,errors,subscribed)
       },
     },
   },
