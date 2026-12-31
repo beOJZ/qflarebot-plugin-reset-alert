@@ -39,7 +39,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.0 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.1 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 
@@ -276,13 +276,18 @@ export async function fetchAntigravityAlerts(): Promise<ResetAlertItem[]> {
     headers: { 'user-agent': USER_AGENT, accept: 'text/html' },
     signal: AbortSignal.timeout(15_000),
   })
-  if (!res.ok) throw new Error(`antigravityreset.com HTTP ${res.status}`)
+  if (!res.ok) {
+    const retry = res.headers.get('retry-after')
+    const until = retry && /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry || '')
+    throw Object.assign(new Error(`antigravityreset.com HTTP ${res.status}`), { status: res.status, until })
+  }
   const html = await res.text()
   const rawEvents = extractAntigravityEvents(html)
 
   const items: ResetAlertItem[] = []
   for (const ev of rawEvents.slice(0, 8)) {
-    if (!ev?.id || !ev.text) continue
+    if (!ev?.id || typeof ev.text !== 'string' || !ev.text.trim() ||
+        !ev.announcedAt || !Number.isFinite(Date.parse(ev.announcedAt))) continue
     const id = String(ev.id)
     const text = cleanText(ev.text)
     const looksPreview =
@@ -301,10 +306,55 @@ export async function fetchAntigravityAlerts(): Promise<ResetAlertItem[]> {
       credit: 'Data: antigravityreset.com (https://antigravityreset.com/)',
     })
   }
+  if (!items.length) throw new Error('未解析到有效公告')
   return items.sort((a, b) => Date.parse(b.announcedAt) - Date.parse(a.announcedAt))
 }
 
-async function fetchAllAlerts(config: Config): Promise<{ items: ResetAlertItem[]; errors: string[] }> {
+const AG_CACHE = 'ag_cache_v1'
+const MINUTE = 60_000
+const MAX_AGE = 7 * 24 * 60 * MINUTE
+interface Snapshot {
+  items: ResetAlertItem[]
+  fetchedAt: number
+  next: number
+  failures: number
+  error?: string
+}
+
+async function readAg(ctx: PluginContext<Config>, errors: string[], display: boolean) {
+  const now = Date.now()
+  let data = await ctx.kv.getJSON<Snapshot>(AG_CACHE).catch(() => null)
+  if (!data || now >= data.next) {
+    try {
+      const items = await fetchAntigravityAlerts()
+      data = { items, fetchedAt: now, next: now + 9 * MINUTE, failures: 0 }
+    } catch (err) {
+      const failures = (data?.failures ?? 0) + 1
+      const { status, until } = err as { status?: number; until?: number }
+      const base = status === 403 || status === 429 ? 60 : 10
+      const delay = Math.min(360, base * 2 ** Math.min(failures - 1, 6)) * MINUTE
+      const next = Math.max(now + delay, until && Number.isFinite(until) ? until : 0)
+      data = {
+        items: data?.items ?? [], fetchedAt: data?.fetchedAt ?? 0,
+        next, failures, error: err instanceof Error ? err.message : '请求失败',
+      }
+    }
+    try {
+      await ctx.kv.put(AG_CACHE, JSON.stringify(data), { ttl: Math.ceil(Math.max(MAX_AGE, data.next - now) / 1000) })
+    } catch {
+      ctx.logger.warn('Antigravity 缓存写入失败')
+    }
+  }
+  if (!data.error) return data.items
+  // Stale records are for status display only, never delivery or subscription seeding.
+  const cached = display && data.items.length && now - data.fetchedAt <= MAX_AGE
+  const note = cached ? '显示缓存（' + formatBeijingTime(new Date(data.fetchedAt).toISOString()) + '），' : ''
+  errors.push(`Antigravity：${data.error}，${note}${Math.ceil((data.next - now) / MINUTE)} 分钟后可刷新`)
+  return cached ? data.items : []
+}
+
+async function fetchAllAlerts(ctx: PluginContext<Config>, display = false): Promise<{ items: ResetAlertItem[]; errors: string[] }> {
+  const config = ctx.config
   const errors: string[] = []
   const items: ResetAlertItem[] = []
   const tasks: Array<Promise<void>> = []
@@ -322,7 +372,7 @@ async function fetchAllAlerts(config: Config): Promise<{ items: ResetAlertItem[]
   }
   if (config.enableAntigravity !== false) {
     tasks.push(
-      fetchAntigravityAlerts()
+      readAg(ctx, errors, display)
         .then((list) => {
           items.push(...list)
         })
@@ -379,6 +429,8 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
     const label = agyLatest.stage === 'preview' ? '最新预告' : '最近重置'
     lines.push(`• ${label}：${formatBeijingTime(agyLatest.announcedAt)}`)
     lines.push(`  ${agyLatest.summary}`)
+  } else if (errors.some(e => e.startsWith('Antigravity'))) {
+    lines.push('• 暂时无法更新，请查看 https://antigravityreset.com/')
   } else {
     lines.push('• 暂无数据')
   }
@@ -422,7 +474,7 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
   const subs = await loadSubs(ctx)
   if (!subs.length) return { pushed: 0, checked: 0, errors: [] }
 
-  const { items, errors } = await fetchAllAlerts(ctx.config)
+  const { items, errors } = await fetchAllAlerts(ctx)
   if (!items.length) return { pushed: 0, checked: 0, errors }
 
   const state = await loadState(ctx)
@@ -500,7 +552,7 @@ export default definePlugin<Config>({
         const subCmd = (args[0] ?? '').trim().toLowerCase()
         const scene = session.scene === 'group' ? 'group' : 'c2c'
         const targetId = (session as { targetId?: string; groupId?: string; userId?: string }).targetId
-          || (session.scene === 'group' ? session.groupId : session.userId)
+          || (session.scene === 'group' ? (session as { groupId?: string }).groupId : session.userId)
         if (!targetId) return '无法识别当前会话 ID'
 
         if (subCmd === 'sub' || subCmd === '订阅' || subCmd === 'on') {
@@ -513,7 +565,7 @@ export default definePlugin<Config>({
           // Seed known alerts on first subscription so old history doesn't spam
           const state = await loadState(ctx)
           if (!state.initialized) {
-            const { items } = await fetchAllAlerts(ctx.config)
+            const { items } = await fetchAllAlerts(ctx)
             await saveState(ctx, {
               initialized: true,
               seenKeys: items.map((i) => i.key),
@@ -536,7 +588,7 @@ export default definePlugin<Config>({
         }
 
         if (subCmd === 'test' || subCmd === '测试') {
-          const { items, errors } = await fetchAllAlerts(ctx.config)
+          const { items, errors } = await fetchAllAlerts(ctx)
           const sample =
             items.find((i) => i.provider === 'codex' && i.stage === 'preview') ??
             items.find((i) => i.provider === 'codex') ??
@@ -562,7 +614,7 @@ export default definePlugin<Config>({
         }
 
         // Default: show latest status
-        const [{ items, errors }, subs] = await Promise.all([fetchAllAlerts(ctx.config), loadSubs(ctx)])
+        const [{ items, errors }, subs] = await Promise.all([fetchAllAlerts(ctx, true), loadSubs(ctx)])
         const subscribed = subs.some((s) => s.scene === scene && s.id === targetId)
         return formatStatusSummary(items, errors, subscribed)
       },
