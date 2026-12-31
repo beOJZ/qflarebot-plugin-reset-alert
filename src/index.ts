@@ -20,6 +20,7 @@ export interface ResetAlertItem {
   summary: string
   announcedAt: string
   url: string
+  authorReplies?: Array<{ author:boolean; at:number; text:string; id:string }>
   insight?: string[]
   deadline?: string
   start?: string
@@ -46,7 +47,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.5 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.6 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 
@@ -196,7 +197,7 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
       } | null
     }>,
     read(CODEX_FEED_URL).catch(() => null) as Promise<{
-      tweets?: Array<{ id: string; at?: string; text?: string; url?: string }>
+      tweets?: Array<{ id: string; is_reply?:boolean; conversation_id?:string; in_reply_to_tweet_id?:string; at?: string; text?: string; url?: string }>
       events?: Array<{ id: string; group?: string; announced_at?: string; summary?: string; url?: string }>
     } | null>,
   ])
@@ -236,6 +237,13 @@ export async function fetchCodexAlerts(ctx?: Context): Promise<ResetAlertItem[]>
       summary: summary || '出现新的额度重置信号，尚未确认生效。',
       windowLabel: Number.isFinite(deadline) ? '截至 ' + formatBeijingTime(end) + '，非确定生效时间' : timing(summary),
     })
+  }
+  for (const item of items) {
+    item.authorReplies=tweets.filter(t=>t.is_reply && t.id!==item.id &&
+      (t.in_reply_to_tweet_id===item.id || t.conversation_id===item.id) &&
+      t.url==='https://x.com/thsottiaux/status/'+t.id && Date.parse(t.at||'')>=Date.parse(item.announcedAt) &&
+      /reset|quota|delay|tomorrow|pm|am\b|propagated/i.test(t.text||'')).slice(0,5)
+      .map(t=>({id:t.id,author:true,at:Date.parse(t.at!),text:(t.text||'').slice(0,300)}))
   }
   return items
 }

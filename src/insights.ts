@@ -10,15 +10,15 @@ type Post = {
   author?: { id: string; screen_name: string; verification?: { verified?: boolean } }
 }
 type Evidence = { author: boolean; at: number; text: string; id: string }
-type Sample = { scanned: number; verified: number; rows: Evidence[]; unavailable?: boolean }
+type Sample = { scanned: number; verified: number; rows: Evidence[]; unavailable?: boolean; cachedAt?:number; reason?:string }
 type Saved = { next: number; fetched: number; sample: Sample }
 
 function collect(data: { status: Post; replies: Post[]; thread?: Post[] }, item: Item): Sample {
-  const root = data.status
+  const root = data?.status
   const owner = item.provider === 'codex' ? 'thsottiaux' : '_mohansolo'
-  if (root?.id !== item.id || root.author?.screen_name?.toLowerCase() !== owner || !root.author?.id ||
+  if (root?.id !== item.id || String(root.author?.screen_name).toLowerCase() !== owner || !root.author?.id ||
       !Array.isArray(data.replies)) throw new Error('thread mismatch')
-  const posts = [...(data.thread || []), ...data.replies].slice(0,120)
+  const posts = [...(Array.isArray(data.thread) ? data.thread : []), ...data.replies].slice(0,120)
   const ids = new Set([item.id])
   const rows: Evidence[] = []
   let verified = 0
@@ -29,7 +29,7 @@ function collect(data: { status: Post; replies: Post[]; thread?: Post[] }, item:
       ids.add(p.id)
       progress = true
       const author = p.author?.id === root.author.id
-      if (!author && (!p.author?.verification?.verified || p.author.screen_name.toLowerCase() === 'grok')) continue
+      if (!author && (!p.author?.verification?.verified || String(p.author.screen_name).toLowerCase() === 'grok')) continue
       if (!author) verified++
       const text = String(p.text || '').replace(/https?:\/\/\S+|@\w+/g,'').replace(/\s+/g,' ').trim().slice(0,320)
       const at = Number(p.created_timestamp) * 1000
@@ -47,26 +47,41 @@ function collect(data: { status: Post; replies: Post[]; thread?: Post[] }, item:
 async function comments(ctx: Context, item: Item): Promise<Sample> {
   const empty: Sample = { scanned:0, verified:0, rows:[], unavailable:true }
   if (!/^\d{12,22}$/.test(item.id) || Date.now()-Date.parse(item.announcedAt)>7*day) return empty
-  const key = 'comments_v1:' + item.provider + ':' + item.id
+  const key = 'comments_v2:' + item.provider + ':' + item.id
   const old = await ctx.kv.getJSON<Saved>(key).catch(()=>null)
   const now = Date.now()
   if (old && now < old.next) return old.sample
   let next = now + (item.stage === 'preview' ? 20 : 60)*minute
   let sample = empty
+  let phase='transport'
+  let fetched=now
   try {
     const res = await fetch('https://api.fxtwitter.com/2/conversation/' + item.id, {
-      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.5 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
-      redirect:'error', signal:AbortSignal.timeout(4000),
+      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.6 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
+      redirect:'manual', signal:AbortSignal.timeout(5500),
     })
+    phase='HTTP '+res.status
     if (!res.ok) {
       const r = res.headers.get('retry-after') || ''
       const until = /^\d+$/.test(r) ? now + Number(r)*1000 : Date.parse(r)
       next = Math.max(next, now + ([403,429].includes(res.status)? 180 : 30)*minute, Number.isFinite(until)?until:0)
       throw new Error('HTTP '+res.status)
     }
-    sample = collect(await res.json() as Parameters<typeof collect>[0],item)
-  } catch { ctx.logger.warn('公开评论暂不可用', {provider:item.provider}) }
-  await ctx.kv.put(key,JSON.stringify({ next, fetched:now, sample }),{ttl:Math.max(7200,Math.ceil((next-now)/1000))}).catch(()=>{})
+    phase='parse '+(res.headers.get('content-type')?.split(';')[0]?.slice(0,40)||'unknown')
+    const data=await res.json() as Parameters<typeof collect>[0] & { code?:number }
+    phase='schema:'+String(Number(data?.code)||0)+':'+[data?.status?.id===item.id,!!data?.status?.author?.id,Array.isArray(data?.replies)].map(Number).join('')
+    sample=collect(data,item)
+  } catch (err) {
+    const name=err instanceof Error ? err.name : 'Error'
+    const reason=phase+':'+name
+    const prior=old?.sample
+    if (old && prior && !prior.unavailable && now-old.fetched<6*60*minute) {
+      fetched=old.fetched
+      sample={...prior,cachedAt:fetched,reason}
+    } else sample={...empty,reason}
+    ctx.logger.warn('公开评论暂不可用', {provider:item.provider,reason})
+  }
+  await ctx.kv.put(key,JSON.stringify({ next, fetched, sample }),{ttl:Math.max(21600,Math.ceil((next-now)/1000))}).catch(()=>{})
   return sample
 }
 
@@ -144,6 +159,11 @@ export async function analyze(ctx:Context,items:Item[],errors:string[]) {
     const history=confirmed?.history||[]
     const guess=pattern(history,preview)
     const sample=await comments(ctx,item)
+    if (sample.unavailable && item.authorReplies?.length) {
+      sample.rows=item.authorReplies
+      sample.scanned=sample.rows.length
+      sample.unavailable=false
+    }
     const d=await infer(ctx,item,sample,history,confirmed?.series?.text,guess?.window)
     const lines:string[]=[]
     const owner=d && sample.rows[d.owner]
@@ -162,6 +182,7 @@ export async function analyze(ctx:Context,items:Item[],errors:string[]) {
       if (i===d.no?neg:pos&&!neg) feedback.push(stamp(r.at)+(i===d.no?' 尚未收到':' 已收到'))
     }
     if (feedback.length) lines.push('认证用户反馈：'+feedback.join('；')+'（发言时间，仅代表个人）')
+    if (sample.cachedAt) lines.push('评论缓存：'+stamp(sample.cachedAt)+'，暂未刷新')
     if (sample.unavailable) lines.push('评论暂不可用，未计入分析')
     else if (!owner&&!feedback.length&&sample.scanned) lines.push('评论样本：'+sample.scanned+' 条，未提取到明确时间反馈')
     item.insight=lines
