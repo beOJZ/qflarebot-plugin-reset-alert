@@ -47,7 +47,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.6 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.7 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 

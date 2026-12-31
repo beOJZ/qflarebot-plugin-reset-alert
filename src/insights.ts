@@ -57,7 +57,7 @@ async function comments(ctx: Context, item: Item): Promise<Sample> {
   let fetched=now
   try {
     const res = await fetch('https://api.fxtwitter.com/2/conversation/' + item.id, {
-      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.6 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
+      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.7 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
       redirect:'manual', signal:AbortSignal.timeout(5500),
     })
     phase='HTTP '+res.status
@@ -170,9 +170,17 @@ export async function analyze(ctx:Context,items:Item[],errors:string[]) {
     if (sample.scanned && !sample.unavailable) ctx.logger.info('公开评论分析', {provider, scanned:sample.scanned, verified:sample.verified, ai:!!d})
     if (owner) lines.push('发布者补充（'+stamp(owner.at)+'）：'+owner.text.slice(0,145))
     if (guess) lines.push('近7天分布：'+guess.summary)
-    if (guess?.window && !owner && (!d || d.mode==='watch')) lines.push((d?'AI 推测':'历史推算')+'：'+guess.window+'（仅供参考）')
-    if (preview && !owner && guess?.window && d && d.mode!=='watch') lines.push('时间推算：现有信息不足以确定下一次时段')
-    if (preview && !owner && !guess?.window) lines.push('时间推算：样本或时间范围不足，暂不预测')
+    // A day-only author confirmation reinforces the forecast, not a precise clock time.
+    // Never substitute a model estimate for an explicit schedule or a postponement.
+    const dateOnly = owner && /\b(?:tomorrow|today|tonight)\b|明天|今天/i.test(owner.text) &&
+      !/\d|delay|postpon|cancel|not |no |later|instead|already|done|finished|morning|afternoon|evening|night|midday|noon|延期|取消|已重置/i.test(owner.text)
+    if (!owner || dateOnly) {
+      if (guess?.window && (!d || d.mode==='watch')) {
+        lines.push((d?'AI 推测':'历史推算')+'：'+guess.window+'（仅供参考）')
+      } else if (preview) {
+        lines.push('时间推算：'+(guess?.window?'现有信息有分歧':'样本或时间范围不足')+'，暂不预测')
+      }
+    }
     const feedback:string[]=[]
     if (d) for (const i of [d.yes,d.no]) {
       const r=sample.rows[i]
