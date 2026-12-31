@@ -39,7 +39,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.1 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.2 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 
@@ -72,105 +72,79 @@ function isRecent(iso: string): boolean {
 }
 
 export async function fetchCodexAlerts(): Promise<ResetAlertItem[]> {
-  const res = await fetch(CODEX_FEED_URL, {
-    headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`codex-reset.com HTTP ${res.status}`)
-  const data = (await res.json()) as {
-    signal?: {
-      tweet_id?: string
-      summary?: string
-      at?: string
-      url?: string
-      kind?: string
-      active?: boolean
-    } | null
-    events?: Array<{
-      id?: string
-      type?: string
-      group?: string
-      summary?: string
-      url?: string
-      announced_at?: string
-      observed_at?: string
-      preview?: boolean
-      official_window?: { label?: string } | null
-      announcement_state?: string
-      observation_result?: string
-    }>
+  async function read(url: string) {
+    const res = await fetch(url, {
+      headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) throw new Error(`codex-reset.com HTTP ${res.status}`)
+    return res.json()
   }
 
-  const map = new Map<string, ResetAlertItem>()
-
-  // 1. Live active signal (preview / candidate announcement)
-  const sig = data.signal
-  if (sig?.active && sig.tweet_id && sig.summary) {
-    const stage: AlertStage = sig.kind === 'confirmed' ? 'confirmed' : 'preview'
-    const key = `codex:${sig.tweet_id}:${stage}`
-    map.set(key, {
-      provider: 'codex',
-      providerLabel: 'OpenAI Codex',
-      id: String(sig.tweet_id),
-      stage,
-      key,
-      summary: cleanText(sig.summary),
-      announcedAt: sig.at ?? new Date().toISOString(),
-      url: sig.url ?? 'https://codex-reset.com/',
-      credit: 'Data: codex-reset.com (https://codex-reset.com/)',
+  // Only forecast determines state. The feed enriches text and permalinks, never timing.
+  const [forecast, feed] = await Promise.all([
+    read('https://codex-reset.com/api/forecast') as Promise<{
+      last_reset_at?: string
+      official_signal?: {
+        tweet_id?: string
+        at?: string
+        summary?: string
+        url?: string
+        active?: boolean
+        window?: { end_at?: string }
+      } | null
+    }>,
+    read(CODEX_FEED_URL).catch(() => null) as Promise<{
+      tweets?: Array<{ id: string; text?: string; url?: string }>
+      events?: Array<{ id: string; group?: string; announced_at?: string; summary?: string; url?: string }>
+    } | null>,
+  ])
+  const last = forecast.last_reset_at
+  if (!last || !Number.isFinite(Date.parse(last))) throw new Error('缺少最近一次已确认重置时间')
+  const tweets = Array.isArray(feed?.tweets) ? feed.tweets : []
+  const events = Array.isArray(feed?.events) ? feed.events : []
+  const event = events.find(e => e.group === 'reset' && Date.parse(e.announced_at || '') === Date.parse(last))
+  const post = event && tweets.find(t => t.id === event.id)
+  const common = {
+    provider: 'codex' as const, providerLabel: 'OpenAI Codex',
+    credit: 'Data: codex-reset.com (https://codex-reset.com/)',
+  }
+  const id = event?.id || last
+  const items: ResetAlertItem[] = [{
+    ...common, id, stage: 'confirmed', key: `codex:${id}:confirmed`,
+    announcedAt: last, url: event?.url || post?.url || 'https://codex-reset.com/',
+    summary: cleanText(post?.text || event?.summary || '追踪站已确认全局额度重置。'),
+  }]
+  const sig = forecast.official_signal
+  const end = sig?.window?.end_at
+  const deadline = Date.parse(end || '')
+  if (sig?.tweet_id && sig.at && sig.active !== false && sig.tweet_id !== id &&
+      Date.parse(sig.at) > Date.parse(last) && !(deadline <= Date.now())) {
+    const tweet = tweets.find(t => t.id === sig.tweet_id)
+    const text = (tweet?.text || sig.summary || '').replace(/\s+/g, ' ').trim()
+    // A long post may only describe the upcoming reset in its closing sentences.
+    const summary = text.length > 260 ? text.slice(0, 55) + ' … ' + text.slice(-190) : text
+    items.unshift({
+      ...common, id: sig.tweet_id, stage: 'preview', key: `codex:${sig.tweet_id}:preview`,
+      announcedAt: sig.at, url: sig.url || tweet?.url || 'https://codex-reset.com/',
+      summary: summary || '出现新的额度重置信号，尚未确认生效。',
+      windowLabel: Number.isFinite(deadline) ? '截至 ' + formatBeijingTime(end) + '，非确定生效时间' : undefined,
     })
   }
-
-  // 2. Structured events (both preview & confirmed reset/boost)
-  const events = Array.isArray(data.events) ? data.events.slice(0, 12) : []
-  for (const ev of events) {
-    if (!ev?.id || !ev.summary) continue
-    const id = String(ev.id)
-    const baseAt = ev.announced_at ?? ev.observed_at ?? ''
-    const windowLabel = ev.official_window?.label || undefined
-    const url = ev.url ?? 'https://codex-reset.com/'
-
-    // Preview alert
-    if (ev.preview === true || ev.announcement_state === 'preview') {
-      const key = `codex:${id}:preview`
-      if (!map.has(key)) {
-        map.set(key, {
-          provider: 'codex',
-          providerLabel: 'OpenAI Codex',
-          id,
-          stage: 'preview',
-          key,
-          summary: cleanText(ev.summary),
-          announcedAt: baseAt,
-          url,
-          windowLabel,
-          credit: 'Data: codex-reset.com (https://codex-reset.com/)',
-        })
-      }
-    }
-
-    // Confirmed / observed reset alert
-    if (ev.preview === false || ev.observation_result === 'reset_observed') {
-      const key = `codex:${id}:confirmed`
-      if (!map.has(key)) {
-        map.set(key, {
-          provider: 'codex',
-          providerLabel: 'OpenAI Codex',
-          id,
-          stage: 'confirmed',
-          key,
-          summary: cleanText(ev.summary),
-          announcedAt: ev.observed_at ?? baseAt,
-          url,
-          windowLabel,
-          credit: 'Data: codex-reset.com (https://codex-reset.com/)',
-        })
-      }
-    }
-  }
-
-  return [...map.values()].sort((a, b) => Date.parse(b.announcedAt) - Date.parse(a.announcedAt))
+  return items
 }
+
+async function readCodex(ctx: PluginContext<Config>) {
+  const key = 'codex_forecast_v1'
+  const now = Date.now()
+  const cached = await ctx.kv.getJSON<{ until: number; items: ResetAlertItem[] }>(key).catch(() => null)
+  if (cached && cached.until > now) return cached.items
+  const items = await fetchCodexAlerts()
+  await ctx.kv.put(key, JSON.stringify({ until: Date.now() + 60_000, items }), { ttl: 120 })
+    .catch(() => ctx.logger.warn('Codex 缓存写入失败'))
+  return items
+}
+
 
 /** Extract JSON array following `"initialEvents":` from antigravityreset.com SSR HTML */
 function extractAntigravityEvents(html: string): Array<{
@@ -361,7 +335,7 @@ async function fetchAllAlerts(ctx: PluginContext<Config>, display = false): Prom
 
   if (config.enableCodex !== false) {
     tasks.push(
-      fetchCodexAlerts()
+      readCodex(ctx)
         .then((list) => {
           items.push(...list)
         })
@@ -414,6 +388,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
   if (codexPreview) {
     lines.push(`• 最新预告：${formatBeijingTime(codexPreview.announcedAt)}`)
     lines.push(`  ${codexPreview.summary}`)
+    if (codexPreview.windowLabel) lines.push(`  预计窗口：${codexPreview.windowLabel}`)
   }
   if (codexConfirmed) {
     lines.push(`• 最近重置：${formatBeijingTime(codexConfirmed.announcedAt)}`)
@@ -442,7 +417,7 @@ function formatStatusSummary(items: ResetAlertItem[], errors: string[], subscrib
 
   lines.push('')
   lines.push(`本会话自动提醒：${subscribed ? '已开启' : '未开启'}（发送 /quota sub 开启，/quota test 预览推送）`)
-  lines.push('Data: codex-reset.com · antigravityreset.com')
+  lines.push('Data: https://codex-reset.com/ · antigravityreset.com')
   return lines.join('\n')
 }
 
@@ -470,6 +445,12 @@ async function saveState(ctx: PluginContext<Config>, state: StoredState): Promis
   await ctx.kv.put(STATE_KEY, JSON.stringify(trimmed))
 }
 
+function deliveryKeys(item: ResetAlertItem): string[] {
+  return item.provider === 'codex'
+    ? [item.key, `codex:${item.announcedAt}:${item.stage}`]
+    : [item.key]
+}
+
 async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: number; checked: number; errors: string[] }> {
   const subs = await loadSubs(ctx)
   if (!subs.length) return { pushed: 0, checked: 0, errors: [] }
@@ -479,16 +460,27 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
 
   const state = await loadState(ctx)
   const seen = new Set(state.seenKeys)
+  // Avoid repeat delivery if feed enrichment disappears or returns, or a legacy
+  // false confirmation is now correctly classified as a preview.
+  for (const item of items) {
+    if (item.provider !== 'codex') continue
+    const legacy = `codex:${item.id}:confirmed`
+    if (item.stage === 'preview' && seen.delete(legacy)) seen.add(item.key)
+    if (deliveryKeys(item).some(k => seen.has(k))) deliveryKeys(item).forEach(k => seen.add(k))
+  }
 
   // First run after initialization: record existing items without spamming historical alerts
   if (!state.initialized) {
-    for (const item of items) seen.add(item.key)
+    for (const item of items) deliveryKeys(item).forEach(k => seen.add(k))
     await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
     return { pushed: 0, checked: items.length, errors }
   }
 
   const fresh = items.filter((item) => !seen.has(item.key) && isRecent(item.announcedAt))
   if (!fresh.length) {
+    if (seen.size !== state.seenKeys.length || state.seenKeys.some(k => !seen.has(k))) {
+      await saveState(ctx, { ...state, seenKeys: [...seen] })
+    }
     return { pushed: 0, checked: items.length, errors }
   }
 
@@ -508,7 +500,7 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
         pushed++
       }
     }
-    seen.add(item.key)
+    deliveryKeys(item).forEach(k => seen.add(k))
   }
 
   await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
@@ -568,7 +560,7 @@ export default definePlugin<Config>({
             const { items } = await fetchAllAlerts(ctx)
             await saveState(ctx, {
               initialized: true,
-              seenKeys: items.map((i) => i.key),
+              seenKeys: items.flatMap(deliveryKeys),
               lastCheckAt: Date.now(),
             })
           }
