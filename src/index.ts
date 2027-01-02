@@ -38,7 +38,19 @@ interface SubscriptionTarget {
   addedAt: number
 }
 
+interface Receipt {
+  at:number; event:string; attempt:number; ok:boolean
+  status?:number; code?:number; messageId?:string; reason?:string
+}
+interface Job {
+  keys:string[]; provider:ProviderKey; at:string; text:string
+  targets:Record<string,number> // -1 accepted; 0..4 unsuccessful attempts
+}
+function chatKey(s:SubscriptionTarget) { return [s.scene,s.id,s.addedAt].join(':') }
+
 interface StoredState {
+  jobs?: Job[]
+  last?: Record<string,Receipt>
   seenKeys: string[]
   initialized: boolean
   lastCheckAt?: number
@@ -48,7 +60,7 @@ const SUBS_KEY = 'subs_v1'
 const STATE_KEY = 'state_v1'
 const MAX_SEEN_KEYS = 200
 const RECENT_WINDOW_MS = 48 * 3600 * 1000
-const USER_AGENT = 'qflarebot-reset-alert/0.1.9 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
+const USER_AGENT = 'qflarebot-reset-alert/0.1.12 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)'
 const CODEX_FEED_URL = 'https://codex-reset.com/api/feed'
 const ANTIGRAVITY_URL = 'https://antigravityreset.com/'
 
@@ -306,6 +318,7 @@ async function readCodex(ctx:Context,errors:string[],display:boolean) {
   const now=Date.now()
   let data=await ctx.kv.getJSON<Snapshot>(key).catch(()=>null)
   if (!data || now>=data.next) {
+    const previous=data
     try {
       const items=await fetchCodexAlerts(ctx)
       data={items,fetchedAt:now,next:Date.now()+60000,failures:0}
@@ -316,7 +329,7 @@ async function readCodex(ctx:Context,errors:string[],display:boolean) {
       const next=Math.max(now+delay*60000, Number.isFinite(until)?Number(until):0)
       data={items:data?.items||[],fetchedAt:data?.fetchedAt||0,failures,next,error:err instanceof Error?err.message:'请求失败'}
     }
-    await ctx.kv.put(key,JSON.stringify(data),{ttl:Math.max(86400,Math.ceil((data.next-now)/1000))}).catch(()=>ctx.logger.warn('Codex 缓存写入失败'))
+    if (shouldPersist(previous,data,now)) await ctx.kv.put(key,JSON.stringify(data),{ttl:Math.max(86400,Math.ceil((data.next-now)/1000))}).catch(()=>ctx.logger.warn('Codex 缓存写入失败'))
   }
   if (!data.error) return data.items.filter(x=>!(Date.parse(x.deadline||'')<=now))
   const stale=display && now-data.fetchedAt<86400000 && data.items.length
@@ -486,10 +499,16 @@ interface Snapshot {
   error?: string
 }
 
+function shouldPersist(previous:Snapshot|null|undefined, data:Snapshot, now:number) {
+  return !previous || !!previous.error || !!data.error || now-previous.fetchedAt>=3600000 ||
+    JSON.stringify(previous.items)!==JSON.stringify(data.items)
+}
+
 async function readAg(ctx: PluginContext<Config>, errors: string[], display: boolean) {
   const now = Date.now()
   let data = await ctx.kv.getJSON<Snapshot>(AG_CACHE).catch(() => null)
   if (!data || now >= data.next || (!data.error && !data.items.some(x => x.history))) {
+    const previous=data
     try {
       const items = await fetchAntigravityAlerts(ctx)
       data = { items, fetchedAt: now, next: now + 9 * MINUTE, failures: 0 }
@@ -505,7 +524,7 @@ async function readAg(ctx: PluginContext<Config>, errors: string[], display: boo
       }
     }
     try {
-      await ctx.kv.put(AG_CACHE, JSON.stringify(data), { ttl: Math.ceil(Math.max(MAX_AGE, data.next - now) / 1000) })
+      if (shouldPersist(previous,data,now)) await ctx.kv.put(AG_CACHE, JSON.stringify(data), { ttl: Math.ceil(Math.max(MAX_AGE, data.next - now) / 1000) })
     } catch {
       ctx.logger.warn('Antigravity 缓存写入失败')
     }
@@ -578,8 +597,9 @@ async function publishReport(ctx:Context,items:ResetAlertItem[],errors:string[])
   const previous=await ctx.kv.getJSON<Report>(REPORT_KEY)
   const flags=flagKey(ctx)
   const seed=items.filter(x=>!errors.some(e=>e.toLowerCase().startsWith(x.provider))).flatMap(deliveryKeys).sort()
-  if(previous?.text===text && previous.test===test && previous.flags===flags && JSON.stringify(previous.seed)===JSON.stringify(seed)) return
-  const report:Report={updated:Date.now(),seed,text,markdown:rich(text).markdown.content,test,flags}
+  const markdown=rich(text).markdown.content
+  if(previous?.text===text && previous.markdown===markdown && previous.test===test && previous.flags===flags && JSON.stringify(previous.seed)===JSON.stringify(seed)) return
+  const report:Report={updated:Date.now(),seed,text,markdown,test,flags}
   await ctx.kv.put(REPORT_KEY,JSON.stringify(report))
 }
 
@@ -587,20 +607,68 @@ const TITLE = '📊 AI 额度重置（东八区时间）'
 function safe(s:string) {
   return s.replace(/[\r\n]+/g,' ').replace(/[<>*_~\[\]#`|@]/g,c=>String.fromCharCode(c.charCodeAt(0)+0xfee0))
 }
+function postLink(raw:string) {
+  try {
+    const u=new URL(raw)
+    if (u.protocol!=='https:' || u.username || u.password || u.port ||
+        /[\s\\<>()[\]]/.test(raw)) return '原帖链接不可用'
+    if (['x.com','twitter.com','www.x.com','www.twitter.com'].includes(u.hostname) &&
+        /^\/(?:[a-zA-Z0-9_]+|i\/web)\/status\/\d+\/?$/.test(u.pathname)) {
+      return '[查看原帖]('+u.origin+u.pathname+')'
+    }
+    if (['codex-reset.com','www.codex-reset.com','antigravityreset.com','www.antigravityreset.com'].includes(u.hostname))
+      return '[查看公告]('+u.href+')'
+  } catch {}
+  return '原帖链接不可用'
+}
+
+const CREDIT_LINKS:Record<string,string> = {
+  'Data: codex-reset.com (https://codex-reset.com/)': '[Codex Reset](https://codex-reset.com/)',
+  'Data: antigravityreset.com (https://antigravityreset.com/)': '[Antigravity Reset](https://antigravityreset.com/)',
+}
+const LINK_SEP = ' ｜ '
+
 function rich(text:string) {
-  const md=text.split('\n').map((line,i)=>{
-    if (!i) return '# '+safe(line)
-    if (line.startsWith('日期　│')) return '**'+line+'**'
-    if (line.startsWith('【')) return '## '+safe(line.slice(1,-1))
+  const lines=text.split('\n')
+  const out:string[]=[]
+  for (let i=0;i<lines.length;i++) {
+    const line=lines[i]
+    if (!i) { out.push('# '+safe(line)); continue }
+    if (line.startsWith('原帖：')) {
+      const link=postLink(line.slice(3).trim())
+      const parts=[(link.startsWith('[查看公告]')?'公告：':'原帖：')+link]
+      const next=lines[i+1]
+      if (next && CREDIT_LINKS[next]) {
+        parts.push('数据：'+CREDIT_LINKS[next])
+        i++
+      }
+      out.push('','***',parts.join(LINK_SEP))
+      continue
+    }
+    if (CREDIT_LINKS[line]) {
+      out.push('','***','数据：'+CREDIT_LINKS[line])
+      continue
+    }
+    if (line==='---') { out.push('','***',''); continue }
+    if (line.startsWith('日期　│')) { out.push('**'+line+'**'); continue }
+    if (line.startsWith('【')) { out.push('## '+safe(line.slice(1,-1))); continue }
     if (line.startsWith('• ')) {
       const pos=line.indexOf('：')
-      if (pos>1) return '**'+safe(line.slice(2,pos))+'**：'+safe(line.slice(pos+1))
+      if (pos>1) { out.push('**'+safe(line.slice(2,pos))+'**：'+safe(line.slice(pos+1))); continue }
     }
-    if (line.startsWith('  ')) return '> '+safe(line.trim())
-    if (line.startsWith('Data: ') && line.includes('FxEmbed')) return '***\n数据：[Codex Reset](https://codex-reset.com/) · [Antigravity Reset](https://antigravityreset.com/) · [FxEmbed](https://github.com/FxEmbed/FxEmbed)'
-    if (line.startsWith('Data:')) return safe(line)
-    return safe(line)
-  }).join('\n')
+    if (line.startsWith('  ')) { out.push('> '+safe(line.trim())); continue }
+    if (line.startsWith('Data: ') && line.includes('FxEmbed')) {
+      out.push('','***','数据：'+[
+        '[Codex Reset](https://codex-reset.com/)',
+        '[Antigravity Reset](https://antigravityreset.com/)',
+        '[FxEmbed](https://github.com/FxEmbed/FxEmbed)',
+      ].join(LINK_SEP))
+      continue
+    }
+    if (line.startsWith('Data:')) { out.push(safe(line)); continue }
+    out.push(safe(line))
+  }
+  const md=out.join('\n')
   return { text, markdown:{content:md} }
 }
 
@@ -713,7 +781,7 @@ async function loadState(ctx: PluginContext<Config>): Promise<StoredState> {
 
 async function saveState(ctx: PluginContext<Config>, state: StoredState): Promise<void> {
   const trimmed: StoredState = {
-    initialized: state.initialized,
+    ...state,
     seenKeys: state.seenKeys.slice(-MAX_SEEN_KEYS),
     lastCheckAt: state.lastCheckAt,
   }
@@ -734,55 +802,74 @@ async function pollAndNotify(ctx: PluginContext<Config>): Promise<{ pushed: numb
   // Never deliver records from a failed provider or use them to seed state.
   const items=all.filter(x=>!errors.some(e=>e.toLowerCase().startsWith(x.provider)))
   if (!subs.length) return { pushed:0,checked:items.length,errors }
-  if (!items.length) return { pushed: 0, checked: 0, errors }
-
   const state = await loadState(ctx)
+  const before = JSON.stringify(state)
   const seen = new Set(state.seenKeys)
-  // Avoid repeat delivery if feed enrichment disappears or returns, or a legacy
-  // false confirmation is now correctly classified as a preview.
-  for (const item of items) {
-    if (item.provider !== 'codex') continue
-    const legacy = `codex:${item.id}:confirmed`
-    if (item.stage === 'preview' && seen.delete(legacy)) seen.add(item.key)
-    if (deliveryKeys(item).some(k => seen.has(k))) deliveryKeys(item).forEach(k => seen.add(k))
-  }
+  const jobs = state.jobs ?? []
+  const last = state.last ?? {}
+  const active = new Set(subs.map(chatKey))
+  for (const key of Object.keys(last)) if (!active.has(key)) delete last[key]
 
-  // First run after initialization: record existing items without spamming historical alerts
-  if (!state.initialized) {
-    for (const item of items) deliveryKeys(item).forEach(k => seen.add(k))
-    await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
-    return { pushed: 0, checked: items.length, errors }
-  }
-
-  const fresh = items.filter((item) => !seen.has(item.key) && isRecent(item.announcedAt))
-  if (!fresh.length) {
-    if (seen.size !== state.seenKeys.length || state.seenKeys.some(k => !seen.has(k))) {
-      await saveState(ctx, { ...state, seenKeys: [...seen] })
+  // Legacy keys are stage-specific. Never convert a confirmation to a preview.
+  for (const item of [...items].reverse()) {
+    const keys = deliveryKeys(item)
+    if (!state.initialized || keys.some(k=>seen.has(k))) {
+      keys.forEach(k=>seen.add(k))
+      continue
     }
-    return { pushed: 0, checked: items.length, errors }
+    if (!isRecent(item.announcedAt)) continue
+    const existing = jobs.find(j=>keys.some(k=>j.keys.includes(k)))
+    if (existing) continue
+    const targets = subs.filter(s=>!s.addedAt || Date.parse(item.announcedAt)>s.addedAt)
+    if (!targets.length) continue
+    jobs.push({keys, provider:item.provider, at:item.announcedAt,
+      text:formatAlertMessage(item,false), targets:Object.fromEntries(targets.map(s=>[chatKey(s),0]))})
   }
 
-  // Send oldest new alert first (e.g. preview before confirmed)
-  fresh.reverse()
   let pushed = 0
-  for (const item of fresh) {
-    const itemTs = Date.parse(item.announcedAt)
-    const msg = formatAlertMessage(item, false)
+  const pending:Job[] = []
+  for (const job of jobs) {
+    if (!isRecent(job.at)) continue
+    const targets = Object.keys(job.targets).filter(k=>active.has(k))
+    if (!targets.length) continue
+    for (const key of Object.keys(job.targets)) if (!active.has(key)) delete job.targets[key]
+    const healthy = ctx.config[job.provider==='codex'?'enableCodex':'enableAntigravity']!==false &&
+      !errors.some(e=>e.toLowerCase().startsWith(job.provider))
     for (const sub of subs) {
-      // Never push announcements published before this chat subscribed
-      if (Number.isFinite(itemTs) && sub.addedAt && itemTs <= sub.addedAt) continue
-      const res = await ctx.api.sendMessage({ scene: sub.scene, id: sub.id }, rich(msg))
-      if (!res.ok) {
-        ctx.logger.warn('重置提醒推送失败', { target: sub, key: item.key, error: res.error })
-      } else {
-        pushed++
+      const key = chatKey(sub)
+      const count = job.targets[key]
+      if (!healthy || count===undefined || count<0 || count>=4) continue
+      const receipt:Receipt = {at:Date.now(),event:job.keys[0],attempt:count+1,ok:false}
+      try {
+        const res = await ctx.api.sendMessage({scene:sub.scene,id:sub.id},rich(job.text))
+        receipt.ok=res.ok
+        receipt.status=res.status
+        receipt.code=res.code
+        receipt.messageId=res.messageId
+        if (!res.ok) receipt.reason='QQ 接口拒绝或未返回成功'
+      } catch {
+        receipt.reason='发送异常，未确认结果'
       }
+      last[key]=receipt
+      job.targets[key]=receipt.ok ? -1 : receipt.attempt
+      const log={...receipt,scene:sub.scene}
+      if (receipt.ok) {
+        pushed++
+        ctx.logger.info('重置提醒接口已接受',log)
+      } else ctx.logger.warn('重置提醒发送失败',log)
     }
-    deliveryKeys(item).forEach(k => seen.add(k))
+    if (targets.every(k=>job.targets[k]===-1)) job.keys.forEach(k=>seen.add(k))
+    else pending.push(job)
   }
-
-  await saveState(ctx, { initialized: true, seenKeys: [...seen], lastCheckAt: Date.now() })
-  return { pushed, checked: items.length, errors }
+  state.initialized=true
+  state.seenKeys=[...seen].slice(-MAX_SEEN_KEYS)
+  if (pending.length || state.jobs) state.jobs=pending
+  if (Object.keys(last).length || state.last) state.last=last
+  if (JSON.stringify(state)!==before) {
+    state.lastCheckAt=Date.now()
+    await saveState(ctx,state)
+  }
+  return { pushed, checked:items.length, errors }
 }
 
 export default definePlugin<Config>({
@@ -815,7 +902,7 @@ export default definePlugin<Config>({
   commands: {
     quota: {
       description: '查询或订阅 AI 额度重置提醒',
-      usage: '/quota [sub|unsub|test|check]',
+      usage: '/quota [sub|unsub|test|check|status]',
       aliases: ['重置', '额度重置', '重置提醒'],
       scenes: ['group', 'c2c'],
       async handler({ session, ctx, args }) {
@@ -850,6 +937,26 @@ export default definePlugin<Config>({
           if (next.length === subs.length) return '当前会话尚未订阅额度重置提醒。'
           await saveSubs(ctx, next)
           return '已关闭本会话的额度重置自动提醒。'
+        }
+
+        if (subCmd==='status' || subCmd==='状态') {
+          const sub=(await loadSubs(ctx)).find(s=>s.scene===scene && s.id===targetId)
+          if (!sub) return '当前会话未订阅。'
+          const state=await loadState(ctx)
+          const key=chatKey(sub)
+          const r=state.last?.[key]
+          const lines=['已订阅，每 10 分钟检查一次。']
+          if (r) {
+            lines.push('最近发送（北京时间）：'+formatBeijingTime(new Date(r.at).toISOString()))
+            lines.push(r.event+' 第'+r.attempt+'次：'+(r.ok?'QQ 接口已接受，非送达回执':r.reason))
+            if (r.status!==undefined) lines.push('HTTP '+r.status+'，业务码 '+(r.code??'无'))
+            if (r.messageId) lines.push('消息 ID：'+r.messageId)
+          } else lines.push('暂无新版发送记录。')
+          for (const job of state.jobs??[]) {
+            const n=job.targets[key]
+            if (n>0 && isRecent(job.at)) lines.push(job.keys[0]+(n>=4?' 重试已用尽':' 等待重试'))
+          }
+          return lines.join('\n')
         }
 
         const report=await ctx.kv.getJSON<Report>(REPORT_KEY).catch(()=>null)

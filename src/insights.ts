@@ -58,7 +58,7 @@ async function comments(ctx: Context, item: Item): Promise<Sample> {
   let fetched=now
   try {
     const res = await fetch('https://api.fxtwitter.com/2/conversation/' + item.id, {
-      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.9 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
+      headers: { accept:'application/json', 'user-agent':'qflarebot-reset-alert/0.1.12 (+https://github.com/beOJZ/qflarebot-plugin-reset-alert)' },
       redirect:'manual', signal:AbortSignal.timeout(5500),
     })
     phase='HTTP '+res.status
